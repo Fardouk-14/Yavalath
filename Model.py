@@ -1,5 +1,5 @@
+import math   
 import copy
-import hashlib
 import random
 import os
 import time
@@ -7,11 +7,47 @@ import datetime
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from Yavalath import player
-from Yavalath import human_player
+from Yavalath import player, Yavalath
 from SmartPlayer import SmartPlayer
+import multiprocessing as mp
+import json
+PARAM_FILE = "AI/param.json"
 
 
+SIGMA_0, SIGMA_MIN, TAU = 0.3, 0.02, 200   # sigma : 30 % au départ, jamais moins de 2 %
+RATE_MIN, RATE_MAX = 0.02, 0.5             # part des poids touchés, tirée pour chaque enfant
+BAREME = {"duel": 4.0, "duel_hasard": 1.0, "trio": 2.0}
+_POPULATION = None  # rempli juste avant de créer le pool ; les workers en héritent (fork)
+
+
+
+
+def _init_worker():
+    """Exécuté une fois au démarrage de chaque worker."""
+    torch.set_num_threads(1)  # un worker = un cœur, sinon torch se marche dessus
+    graine = (os.getpid() * 1000003 + time.time_ns()) % 2**32
+    random.seed(graine)       # sinon tous les workers tirent les MÊMES nombres au hasard
+    torch.manual_seed(graine)
+
+def jouer_match(indices):
+    """Joue les 7 parties d'un match et RENVOIE les points de p1 et p2 (p3 n'est pas noté)."""
+    i1, i2, i3 = indices
+    p1, p2, p3 = _POPULATION[i1], _POPULATION[i2], _POPULATION[i3]
+    plateau = Yavalath()
+    pts = {p.id: {"win": 0, "loss": 0, "draw": 0} for p in (p1, p2)}
+    parties = [([p1, p2], 0, "duel"), ([p2, p1], 0, "duel"),
+               ([p1, p2], 4, "duel_hasard"), ([p2, p1], 4, "duel_hasard"),
+               ([p1, p2, p3], 0, "trio"), ([p3, p1, p2], 0, "trio"), ([p2, p3, p1], 0, "trio")]
+    for ordre, hasard, type_partie in parties:
+        w, l, d = plateau.new_game(ordre, parties=1, display=False, coups_aleatoires=hasard)
+        score = BAREME[type_partie]
+        if w is not None and w.id in pts:
+            pts[w.id]["win"] += score
+        for p in l:
+            if p.id in pts: pts[p.id]["loss"] -= score / 4
+        for p in d:
+            if p.id in pts: pts[p.id]["draw"] += score / 2
+    return pts
 
 class YavalathNN(nn.Module):
     def __init__(self, input_size=61*4, output_size=61, hidden_size=128):
@@ -94,33 +130,8 @@ class AI_Player(player):
         if plateau.jouer_coup(move, self):
             self.mémoriser_case(plateau, move)
         return move
-    
     def choisir_case(self, plateau):
-        state=[]
-        #attribuer un état à chaque case qui sera utilisé comme entrée pour chaque noeud du réseau de neurones
-        #parcourir le dictionnaire plateau.get_all_cases() dans l'ordre des clés (de la plus petite à la plus grande)
-        #ajouter 0 à la case si elle est vide, -1 si elle est occupée par soi-même, l'ID du joueur si elle est occupée par un autre joueur
-        state+=plateau.legal_moves()
-        state+=self.get_my_cases()
-        # Canaux 3 et 4 : Adversaires (ordonnés par ID pour être déterministe)
-        other_players = [p for p in plateau.players if p.get_id() != self.get_id()]
-        other_players.sort(key=lambda p: p.get_id())  # Ordre déterministe !
-        
-        for p in other_players:
-            state += list(plateau.get_case_occupied_by(p))
-        
-        # Padding si moins de 2 adversaires (partie à 2 joueurs)
-        while len(state) < 61 * 4:
-            state += [False] * 61
-        # plateau_cases=plateau.sorted_cases_id
-        # for case_id in plateau_cases:
-        #     case = plateau.get_case_by_id(case_id)
-        #     if case.is_empty():
-        #         state.append(0)
-        #     elif case.ennemy_of(self):
-        #         state.append(case.get_player_id())
-        #     else:
-        #         state.append(-1)
+        state = plateau.encoder(self)
         
         state_tensor = torch.FloatTensor(state).unsqueeze(0)  # Ajouter une dimension batch
         # En mode jeu (eval), on désactive le calcul des gradients pour aller plus vite
@@ -162,11 +173,44 @@ class EvolutionTrainer:
         self.mutation_rate = mutation_rate # Probabilité qu'un poids mute
         self.sigma = sigma # Force de la mutation
         self.generation = 0
-        self.population = [] 
+        self.population = []
+        self.scores={}
         self.best_model = None
         self.autorate = autorate
-    def initialize_population(self, checkpoint="AI/best.pth"):
+
+    def sauver_etat(self, chemin_modele):
+        etat = {
+            "generation": self.generation,
+            "modele": chemin_modele,
+            "autorate": self.autorate,
+            "mutation_rate": self.mutation_rate,
+            "sigma": self.sigma,
+            "population_size": self.population_size,
+            "date": datetime.datetime.now().isoformat(timespec="seconds"),
+        }
+        tmp = PARAM_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(etat, f, indent=2)
+        os.replace(tmp, PARAM_FILE)  # écriture atomique : un Ctrl+C ne laisse jamais un fichier à moitié écrit
+
+    def charger_etat(self):
+        if not os.path.exists(PARAM_FILE):
+            return None
+        with open(PARAM_FILE) as f:
+            etat = json.load(f)
+        self.generation = etat["generation"]
+        self.autorate = etat["autorate"]
+        self.mutation_rate = etat["mutation_rate"]
+        self.sigma = etat["sigma"]
+        print(f"Reprise à la génération {self.generation} (état du {etat['date']})")
+        return etat["modele"]
+    
+    def initialize_population(self, checkpoint="AI/best.pth", reprendre=True):
         """Crée une population. Si un checkpoint existe, on part de lui."""
+        if reprendre:
+            modele = self.charger_etat()
+            if modele:
+                checkpoint = modele
         self.population = []
         
         start_model = YavalathNN()
@@ -192,91 +236,110 @@ class EvolutionTrainer:
         self.players = [AI_Player(model=model, train_mode=False) for model in self.population]
         for player in self.players:
             player.reset()
+            
 
     def mutate(self, model):
         """Crée une copie mutée d'un modèle"""
         child = copy.deepcopy(model)
         child_state = child.state_dict()
         if self.autorate:
-            self.mutation_rate = min(1 / (self.generation/10), 1) if self.generation > 0 else 1
-            self.sigma = min(1 / (self.generation/10), 1) if self.generation > 0 else 1
+            g = self.generation
+            self.sigma = SIGMA_MIN + (SIGMA_0 - SIGMA_MIN) * math.exp(-g / TAU)
+            self.mutation_rate = math.exp(random.uniform(math.log(RATE_MIN), math.log(RATE_MAX)))
         with torch.no_grad():
-            for param_key in child_state:
-                # On récupère le tenseur de poids
-                param_tensor = child_state[param_key]
-                # On crée un masque de mutation (quels poids vont changer ?)
+            for param_key, param_tensor in child_state.items():
                 mask = torch.rand_like(param_tensor) < self.mutation_rate
-                # On génère du bruit gaussien
-                noise = torch.randn_like(param_tensor) * self.sigma
-                # On applique le bruit seulement là où le masque est True
-                child_state[param_key] += mask * noise
-        
+                noise = torch.randn_like(param_tensor) * self.sigma * param_tensor.std()
+                param_tensor += mask * noise
         child.load_state_dict(child_state)
         return child
 
-    def evaluate_match(self, p1, p2, p3):
-        """Joue un match entre trois modèles et retourne le gagnant (1, 2, 3, 0 si nul)"""
-        
-        # On lance la partie (il faut modifier légèrement Yavalath pour qu'il ne fasse pas de print/input bloquants)
-        # Idéalement, play_game devrait retourner l'ID du gagnant sans input utilisateur
-        self.plateau.new_game([p1, p2], parties=1, display=False, pondération=4)
-        self.plateau.new_game([p2, p1], parties=1, display=False, pondération=4) 
-        # On fait jouer des parties déjà commencées pour éviter l'overfitting
-        self.plateau.new_game([p1, p2], parties=1, display=False, coups_aleatoires=4) 
-        self.plateau.new_game([p2, p1], parties=1, display=False, coups_aleatoires=4) 
-        # choisi un 3ème joueur aléatoire pour mélanger les choses avec un ordre aléatoire
-        for order in [[p1, p2, p3], [p3, p1, p2], [p2, p3, p1]]:
-            self.plateau.new_game(order, parties=1, display=False, pondération=2)
-
-        # Ce morceau dépend de comment new_game stocke le résultat
-        # Supposons qu'on regarde les wins
-        # if p1.wins > p2.wins: return model_a
-        # if p2.wins > p1.wins: return model_b
-        # return None # Match nul
+    
+    def make_child(self, model1, model2):
+        """Crée un enfant à partir de deux modèles parents"""
+        child = copy.deepcopy(model1)
+        with torch.no_grad():
+            for name, layer in child.named_children():
+                if isinstance(layer, nn.Linear):
+                    l1, l2 = getattr(model1, name), getattr(model2, name)
+                    mask = torch.rand(layer.out_features) < 0.5          # un tirage par neurone
+                    layer.weight.copy_(torch.where(mask[:, None], l1.weight, l2.weight))
+                    layer.bias.copy_(torch.where(mask, l1.bias, l2.bias))
+        return self.mutate(child)
 
     def run_generation(self, plateau_cls):
         """Fait jouer la population en tournoi"""
-        self.plateau=plateau_cls()
         self.generation += 1
         print(f"--- Génération {self.generation} ---")
         
         random.shuffle(self.players)
-        
+        self.scores = {}
+        for player in self.players:
+            self.scores[player.id] = {}  
+            self.scores[player.id]["win"] = 0
+            self.scores[player.id]["loss"] = 0
+            self.scores[player.id]["draw"] = 0
+            self.scores[player.id]["total"] = 0
         
         # Tournoi : on prend les IA par paires
         # on fait jouer chaque IA contre toutes les autres
-        for i in range(len(self.players)):
-            for j in range(i + 1, len(self.players)):
-                p1 = self.players[i]
-                p2 = self.players[j]
-                # ajout d'un 3ème joueur dans la liste pour avoir une partie à 3 joueurs
-                p3 = random.choice(self.players)
-                # On fait jouer le match
-                self.evaluate_match(p1, p2, p3)
+        global _POPULATION
+        _POPULATION = self.players
+        n = len(self.players)
+        taches = []
+        for i in range(n):
+            for j in range(i + 1, n):
+                k = random.choice([x for x in range(n) if x != i and x != j])
+                taches.append((i, j, k))
+        # les matchs avec un SmartPlayer de haut niveau d'abord : ce sont les plus longs
+        taches.sort(key=lambda t: -max(getattr(self.players[x], "difficulty", 0) for x in t))
+        nb_workers = max(1, (os.cpu_count() or 2) - 2)
+        with mp.get_context("fork").Pool(nb_workers, initializer=_init_worker) as pool:
+            for pts in pool.imap_unordered(jouer_match, taches, chunksize=1):
+                for pid, s in pts.items():
+                    for cle in ("win", "loss", "draw"):
+                        self.scores[pid][cle] += s[cle]
+        for p in self.players:
+            s = self.scores[p.id]
+            s["total"] = s["win"] + s["loss"] + s["draw"]
                 
         # 2.5 on filtre les joueurs qui sont des SmartPlayer (si on en a ajouté pour remplir la population) pour ne pas les sélectionner
         for player in self.players:
             if isinstance(player, SmartPlayer):
-                player.wins = -1  # On les met en bas du classement pour ne pas les sélectionner
+                self.scores[player.id]["total"] = -999999999 # On les met en bas du classement pour ne pas les sélectionner
+                
+                #player.wins = -1   # ancienne implémentation
         # 3. Tri par score accumulé
-        self.players.sort(key=lambda p: p.wins, reverse=True)
+        # self.players.sort(key=lambda p: p.wins, reverse=True) # ancienne implémentation
+        # tri des ID de joueurs dans self.score selon leur score de win et récupération d'une liste triée
+        #scores_board = sorted(self.scores.keys(), key=lambda id: self.scores[id]["win"], reverse=True)
         # Sélection des meilleurs
         num_selected = max(2, int(self.population_size*0.2)) # On garde au moins 2
-        selected_models = [p for p in self.players[:num_selected]] 
+        # récupérations des meilleurs players selon les id du scores_board
+        classement = sorted(self.players, key=lambda p: self.scores[p.id]["total"], reverse=True)
+        selected_models = classement[:num_selected]
+        #selected_models = [p for p in self.players[:num_selected]]  # ancienne implémentation
         #ajoutés à la prochaine génération
         next_gen = list(selected_models)
         # Sauvegarde du meilleur modèle
         self.best_model = next_gen[0].model
         self.best_model.save_model(f"AI/best.pth")
-        print(f"Meilleur score cette génération : {next_gen[0].wins} victoires.")
+        self.sauver_etat("AI/best.pth")
+        print(f"Meilleur score cette génération : {self.scores[next_gen[0].id]['total']} points.")
         # Réinitialisation des scores des joueurs sélectionnés et génération suivante
 
         for player in next_gen:
             player.reset() # Réinitialisation des scores
         # Génération de mutants pour remplir 1/5 de la population
-        while len(next_gen) < int(self.population_size*0.6):
+        while len(next_gen) < int(self.population_size*0.4):
             parent = random.choice(selected_models)
             child = self.mutate(parent.model)
+            joueur_child = AI_Player(model=child, train_mode=False)
+            joueur_child.reset()
+            next_gen.append(joueur_child)
+        while len(next_gen) < int(self.population_size*0.6):
+            parent1, parent2 = random.sample(selected_models, 2)
+            child = self.make_child(parent1.model, parent2.model)
             joueur_child = AI_Player(model=child, train_mode=False)
             joueur_child.reset()
             next_gen.append(joueur_child)
@@ -286,7 +349,7 @@ class EvolutionTrainer:
             joueur_nouveau.reset()
             next_gen.append(joueur_nouveau)
         while len(next_gen) < self.population_size:
-            bot_difficulty = random.choice([1,2,3,4,5,1,2,3,4,1,2,3,1,2,1])
+            bot_difficulty = random.choice([0,1,2,3,4,5,0,1,2,3,4,0,1,2,3,0,1,2,0,1,0])
             joueur_nouveau = SmartPlayer(id=len(next_gen), color="green", difficulty=bot_difficulty)
             joueur_nouveau.reset()
             next_gen.append(joueur_nouveau)
@@ -301,12 +364,25 @@ class EvolutionTrainer:
 
 if __name__ == "__main__":
     from Yavalath import Yavalath
+    # récupérer l'heure d'arrêt de la ligne de commande si fournie
+    # --- CONFIGURATION DE L'HEURE DE FIN ---
+    HEURE_ARRET = 0     # Heure (0-23)
+    MINUTE_ARRET = 0   # Minutes (0-59)
+
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--heure_arret", type=int, help="Heure d'arrêt (0-23)")
+    parser.add_argument("--minute_arret", type=int, help="Minute d'arrêt (0-59)")
+    args = parser.parse_args()
+    if args.heure_arret is not None:
+        HEURE_ARRET = args.heure_arret
+    if args.minute_arret is not None:
+        MINUTE_ARRET = args.minute_arret
 
     auto=False  # Mettre à False pour voir les démonstrations
-    if not auto:
-        random_player = SmartPlayer(1, "green")
-
-                    
+    Ennemies=[SmartPlayer(id=0, color="blue", difficulty=0), SmartPlayer(id=1, color="red", difficulty=1),
+              SmartPlayer(id=2, color="green", difficulty=2),SmartPlayer(id=3, color="yellow", difficulty=3),
+              SmartPlayer(id=4, color="purple", difficulty=4),SmartPlayer(id=5, color="orange", difficulty=5)]                    
     print("Démarrage de l'entraînement...")
     
     # 1. Configuration de l'entraîneur
@@ -316,9 +392,6 @@ if __name__ == "__main__":
     
     # 2. Création de la première génération (aléatoire)
     trainer.initialize_population()
-    # --- CONFIGURATION DE L'HEURE DE FIN ---
-    HEURE_ARRET = 20     # Heure (0-23)
-    MINUTE_ARRET = 0   # Minutes (0-59)
     # ---------------------------------------
     
     now = datetime.datetime.now()
@@ -347,23 +420,42 @@ if __name__ == "__main__":
             print(f"    [Temps restant avant arrêt : {remaining_str}]")
             
             # --- Sauvegarde régulière de sécurité ---
-            if gen % 5 == 0:
-                trainer.best_model.save_model(f"trainning/{gen}.pth")
+            if trainer.generation % 5 == 0:
+                trainer.best_model.save_model(f"trainning/{trainer.generation}.pth")
 
             # (Optionnel) Tous les 10 tours, on fait jouer le champion contre un random pour voir
-            if (gen + 1) % 10 == 0:
+            if (trainer.generation) % 10 == 0:
                 if not auto:
-                    print(f"\n--- Match de démonstration (Gen {gen+1}) ---")
-                    champion_model = trainer.best_model
-                    
-                    # Le champion joue contre une IA aléatoire (fraîchement créée)
-                    champ_player = AI_Player(model=champion_model, train_mode=False, player_id=1, color="red")
+                    print(f"\n--- Match de démonstration (Gen {trainer.generation+1}) ---")
+                    victoire = 0
+                    defaite = 0
+                    nul = 0
+                    for bot in Ennemies:
+                        champion_model = trainer.best_model
+                        
+                        # Le champion joue contre une IA aléatoire (fraîchement créée)
+                        champ_player = AI_Player(model=champion_model, train_mode=False, player_id=1, color="red")
 
-                    #random_player = human_player(2, "blue")
-                
-                    plateau_demo = Yavalath()
-                    # On affiche ce match pour que vous puissiez voir les progrès (display=True)
-                    plateau_demo.new_game([champ_player, random_player], parties=1, display=True)
+                        #random_player = human_player(2, "blue")
+                        random_player = bot
+                    
+                        plateau_demo = Yavalath()
+                        # On affiche ce match pour que vous puissiez voir les progrès (display=True)
+                        test=plateau_demo.new_game([champ_player, random_player], parties=1, display=False)
+                        if test[0] == champ_player : 
+                            victoire += 1
+                        elif champ_player in test[2]:
+                            nul += 1
+                        else :
+                            defaite += 1
+                        test=plateau_demo.new_game([random_player, champ_player], parties=1, display=False)
+                        if test[0] == champ_player : 
+                            victoire += 1
+                        elif champ_player in test[2]:
+                            nul += 1
+                        else :
+                            defaite += 1
+                    print(f"Résultats : {victoire} victoires, {nul} nuls, {defaite} défaites")
                     print("--- Fin de la démonstration ---\n")
 
     except KeyboardInterrupt:

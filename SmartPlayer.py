@@ -72,13 +72,16 @@ class SmartPlayer(player):
         q, r = case.get_coordonnées()
         score = 0
         
-        # 1. Vérifie si ce coup nous fait PERDRE (3 en ligne)
-        if self.creates_line(plateau, q, r, self, 3):
-            return -10000  # Éviter à tout prix
-        
-        # 2. Vérifie si ce coup nous fait GAGNER (4 en ligne)
+        # 1. Vérifie si ce coup nous fait GAGNER (4 en ligne ou plus)
+        # Testé AVANT la défaite : un coup qui fait 4 dans une direction
+        # et 3 dans une autre est gagnant (règle de Yavalath, et l'arbitre
+        # de Yavalath.py donne aussi la victoire dans ce cas).
         if self.creates_line(plateau, q, r, self, 4):
             return 10000  # Victoire immédiate
+
+        # 2. Vérifie si ce coup nous fait PERDRE (exactement 3 en ligne)
+        if self.creates_line(plateau, q, r, self, 3):
+            return -10000  # Éviter à tout prix
         
         # 3. Vérifie si on bloque une victoire adverse (4 en ligne ennemi)
         for p in plateau.players:
@@ -193,16 +196,22 @@ class SmartPlayer(player):
         case = plateau.get_case_by_id(case_id)
         q, r = case.get_coordonnées()
         
-        if self.creates_line(plateau, q, r, target_player, 3):
-            return -10000
+        # Victoire testée avant la défaite (voir evaluate_move)
         if self.creates_line(plateau, q, r, target_player, 4):
             return 10000
+        if self.creates_line(plateau, q, r, target_player, 3):
+            return -10000
         
         return self.centrality_bonus(q, r)  # Simple évaluation 
     
 
     def creates_line(self, plateau, q, r, target_player, length):
-        """Vérifie si jouer en (q,r) crée une ligne de 'length' pour target_player."""
+        """Vérifie si jouer en (q,r) crée une ligne de 'length' pour target_player.
+
+        length=4 : au moins 4 alignés (victoire).
+        length=3 : EXACTEMENT 3 alignés (défaite). Avant, ce test acceptait
+        aussi 4 et plus, si bien que chaque coup gagnant était vu comme perdant.
+        """
         directions = [(1, 0), (0, 1), (-1, 1)]
         
         for dq, dr in directions:
@@ -230,7 +239,7 @@ class SmartPlayer(player):
                 else:
                     break
             
-            if count >= length:
+            if (count >= 4) if length >= 4 else (count == length):
                 return True
         
         return False

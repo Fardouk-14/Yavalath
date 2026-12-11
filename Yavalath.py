@@ -90,9 +90,6 @@ class player:
         self.pondération = pondération
     
     def reset(self):
-        self.wins = 0
-        self.losses = 0
-        self.draws = 0
         self.new_game()
     
     def get_color(self):
@@ -101,11 +98,9 @@ class player:
     def set_lost(self):
         if not self.has_lost:
             self.has_lost = True
-            self.losses += 1*self.pondération
     def set_won(self):
         if not self.has_won:
             self.has_won = True
-            self.wins += 1*self.pondération
     #retourne un ID de coup à jouer
     def jouer(self, plateau):
         return None
@@ -260,7 +255,7 @@ class Yavalath:
         
         self.mask_legal = Yavalath._ALL_LEGAL.copy()
         for player in self.players:
-            player.new_game(self.pondération)
+            player.new_game()
     def is_full(self):
         return not any(self.mask_legal)
     
@@ -274,6 +269,19 @@ class Yavalath:
         if self.coups <= 1:
             return Yavalath._ALL_LEGAL[:]
         return self.mask_legal[:]
+
+    def encoder(self, joueur):
+        """Le plateau vu par `joueur` : 4 × 61 valeurs (libres, les siennes, adversaire 1, adversaire 2)."""
+        cases = [self.cases_by_id[i] for i in self.sorted_cases_id]
+        canaux = [self.legal_moves(),                          # 1. cases jouables
+                  [c.player is joueur for c in cases]]         # 2. mes pions
+        adversaires = sorted((p for p in self.players if p is not joueur), key=lambda p: p.get_id())
+        for p in adversaires[:2]:                              # 3. et 4. les adversaires, ordre fixe
+            canaux.append([c.player is p for c in cases])
+        while len(canaux) < 4:                                 # partie à 2 : canal 4 vide
+            canaux.append([False] * 61)
+        return [v for canal in canaux for v in canal]
+    
     #si un joureur a aligné 4 pions, il gagne
     def detect_win_loss(self, last_move_id=None):
         
@@ -333,8 +341,8 @@ class Yavalath:
             return True
         return False
         
-    def new_game(self, players, parties=1, display=True, coups_aleatoires=0,pondération=1):
-        self.pondération=pondération
+    def new_game(self, players, parties=1, display=True, coups_aleatoires=0):
+        # Initialise une nouvelle partie avec les joueurs donnés et les paramètres spécifiés et retourne un tuple : (joueur victorieux, joueur(s) perdant(s))
         self.players = players
         self.display = display
         try:
@@ -359,16 +367,29 @@ class Yavalath:
                     if self.display:
                         print(f"{coups_aleatoires} coups aléatoires joués au début.")
                         self.afficher_plateau()
-                self.play_game()
+                result = self.play_game()
                 #input("Appuyez sur Entrée pour continuer...")
-                for player in self.players:
-                    if self.display:
-                        print(f"Joueur {player.get_id()} - Victoires: {player.wins}, Défaites: {player.losses}, Nuls: {player.draws}")
+                #for player in self.players:
+                #    if self.display:
+                #        print(f"Joueur {player.get_id()} - Victoires: {player.wins}, Défaites: {player.losses}, Nuls: {player.draws}")
         finally:
             if self.display and self.fig:
                 plt.close(self.fig)
                 self.fig = None
                 self.ax = None
+        # Retourne le joueur victorieux et les joueurs perdants
+        winner = None
+        losers = []
+        draw = []
+        for player in self.players:
+            if player.has_won:
+                winner = player
+            elif player.has_lost:
+                losers.append(player)
+            else:
+                draw.append(player)
+        return (winner, losers, draw)
+
 
     def play_game(self):
         # boucle principale du jeu
@@ -376,6 +397,7 @@ class Yavalath:
         # on analyse le plateau après chaque coup
         # on affiche le plateau après analyse
         # on termine la partie si un joueur a gagné, s'il ne reste qu'un joueur qui peut jouer ou si le plateau est plein
+        # retourne 0 si match nul, 1 si un joueur a gagné
         alive_players = self.players.copy()
         while len(alive_players) > 0:
             alive_players = [p for p in self.players if not p.has_lost]
@@ -383,13 +405,13 @@ class Yavalath:
             if len(alive_players) == 0:
                 if self.display:
                     print("Tous les joueurs ont perdu!")
-                return
+                return 0
             
             if len(alive_players) == 1:
                 alive_players[0].set_won()
                 if self.display:
                     print(f"Le joueur {alive_players[0].get_id()} a gagné!")
-                return
+                return 1
         
             for player in alive_players:
                 if not player.has_lost:
@@ -406,14 +428,14 @@ class Yavalath:
                                 p.set_lost()
                         if self.display:
                             print(f"Le joueur {player.get_id()} a gagné la partie!")
-                        return
+                        return 1
                     #vérifie si le plateau est plein
                     if self.is_full():
-                        for player in self.players:
-                            player.draws += 1 if (not player.has_lost and not player.has_won) else 0
+                        #for player in self.players:
+                            #player.draws += 1 if (not player.has_lost and not player.has_won) else 0
                         if self.display:
                             print("Le plateau est plein, la partie se termine par un match nul.")
-                        return
+                        return 0
 
 
 class RobotPlayer(player):
