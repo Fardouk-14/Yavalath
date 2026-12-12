@@ -1,10 +1,14 @@
 # SmartPlayer.py
 from Yavalath import player, Yavalath
-from random import choice
+from random import Random
+import time
+
 
 class SmartPlayer(player):
     def __init__(self, id, color, difficulty=5):
         super().__init__(id, color)
+        #initialisation du seed avec l'ID et l'heure
+        self.rng = Random()
         self.difficulty = difficulty
     
     def jouer(self, plateau):
@@ -18,8 +22,8 @@ class SmartPlayer(player):
             return None
         max_score = max(coups.values())
         best_moves = [move for move, score in coups.items() if score == max_score]
-        
-        return choice(best_moves)
+        self.rng.seed(None)
+        return self.rng.choice(best_moves)
 
     def evaluate_best_move(self, plateau, recursion_depth=None):
         if recursion_depth is None:

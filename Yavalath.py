@@ -1,5 +1,5 @@
 import matplotlib.pyplot as plt
-from random import choice
+from random import choice, random
 
 
 def graycode(n):
@@ -83,11 +83,10 @@ class player:
         if idx is not None:
             self.my_cases[idx] = True
 
-    def new_game(self, pondération=1):
+    def new_game(self):
         self.has_lost = False
         self.has_won = False
         self.my_cases=[False]*61
-        self.pondération = pondération
     
     def reset(self):
         self.new_game()
@@ -429,6 +428,15 @@ class Yavalath:
                         if self.display:
                             print(f"Le joueur {player.get_id()} a gagné la partie!")
                         return 1
+                    # s'il vient d'aligner 3 et qu'il ne reste qu'un joueur, celui-ci gagne tout de suite
+                    # (sinon la boucle le faisait encore jouer un coup, qui pouvait changer le résultat)
+                    if player.has_lost:
+                        restants = [p for p in self.players if not p.has_lost]
+                        if len(restants) == 1:
+                            restants[0].set_won()
+                            if self.display:
+                                print(f"Le joueur {restants[0].get_id()} a gagné!")
+                            return 1
                     #vérifie si le plateau est plein
                     if self.is_full():
                         #for player in self.players:

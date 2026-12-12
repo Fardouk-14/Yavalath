@@ -11,12 +11,15 @@ from Yavalath import player, Yavalath
 from SmartPlayer import SmartPlayer
 import multiprocessing as mp
 import json
+from ExpertPlayer import ExpertPlayer
+
 PARAM_FILE = "AI/param.json"
-
-
+DOSSIER_PANTHEON = "AI/pantheon"
+DOSSIER_INSTANTANES = "trainning"
 SIGMA_0, SIGMA_MIN, TAU = 0.3, 0.02, 200   # sigma : 30 % au départ, jamais moins de 2 %
 RATE_MIN, RATE_MAX = 0.02, 0.5             # part des poids touchés, tirée pour chaque enfant
 BAREME = {"duel": 4.0, "duel_hasard": 1.0, "trio": 2.0}
+POIDS_EXPERT = 3.0   # une partie contre un ExpertPlayer compte 3 fois plus
 _POPULATION = None  # rempli juste avant de créer le pool ; les workers en héritent (fork)
 
 
@@ -41,6 +44,8 @@ def jouer_match(indices):
     for ordre, hasard, type_partie in parties:
         w, l, d = plateau.new_game(ordre, parties=1, display=False, coups_aleatoires=hasard)
         score = BAREME[type_partie]
+        if any(isinstance(p, ExpertPlayer) for p in ordre):
+            score *= POIDS_EXPERT
         if w is not None and w.id in pts:
             pts[w.id]["win"] += score
         for p in l:
@@ -48,10 +53,37 @@ def jouer_match(indices):
         for p in d:
             if p.id in pts: pts[p.id]["draw"] += score / 2
     return pts
+def symetries_plateau():
+    """Les 12 symétries de l'hexagone (6 rotations, 6 réflexions), sous forme de permutations.
+
+    Renvoie un tenseur (12, 61) : la case n° i (dans l'ordre de l'encodage) va en case n° p[g, i]
+    par la symétrie g. Rotation de 60° : (q, r) -> (-r, q + r). Réflexion : (q, r) -> (r, q).
+    """
+    plateau = Yavalath()
+    coords = [plateau.cases_by_id[i].get_coordonnées() for i in plateau.sorted_cases_id]
+    numero = {c: k for k, c in enumerate(coords)}
+    perms = []
+    for miroir in (False, True):
+        for sixiemes in range(6):
+            p = []
+            for q, r in coords:
+                if miroir:
+                    q, r = r, q
+                for _ in range(sixiemes):
+                    q, r = -r, q + r
+                p.append(numero[(q, r)])
+            perms.append(p)
+    return torch.tensor(perms)
 
 class YavalathNN(nn.Module):
-    def __init__(self, input_size=61*4, output_size=61, hidden_size=128):
+    def __init__(self, input_size=61*4, output_size=61, hidden_size=128, symetrique=True):
         super(YavalathNN, self).__init__()
+        # Le réseau voit le plateau sous ses 12 orientations et fait la moyenne.
+        # persistent=False : ces index ne vont pas dans le .pth, et mutate/make_child ne les touchent pas.
+        self.symetrique = symetrique
+        p = symetries_plateau()
+        self.register_buffer("sym_p", p, persistent=False)                          # case i -> case p[g, i]
+        self.register_buffer("sym_inv", torch.argsort(p, dim=1), persistent=False)  # permutation inverse
         
         self.fc1 = nn.Linear(input_size, hidden_size*2)
         self.relu1 = nn.ReLU()
@@ -67,7 +99,7 @@ class YavalathNN(nn.Module):
         
         self.output = nn.Linear(hidden_size // 2, output_size)
         
-    def forward(self, x):
+    def reseau(self, x):
         x = self.relu1(self.fc1(x))
         x = self.dropout1(x)
         
@@ -79,7 +111,15 @@ class YavalathNN(nn.Module):
         
         x = self.output(x)
         return x
-    
+    def forward(self, x):
+        if not self.symetrique:
+            return self.reseau(x)
+        n, g = x.shape[0], self.sym_p.shape[0]
+        vues = x.view(n, 4, 61)[:, :, self.sym_inv]                  # les 12 plateaux transformés
+        vues = vues.permute(2, 0, 1, 3).reshape(g * n, 4 * 61)       # en un seul calcul
+        sorties = self.reseau(vues).view(g, n, 61)
+        sorties = sorties.gather(2, self.sym_p[:, None, :].expand(g, n, 61))  # remises à l'endroit
+        return sorties.mean(dim=0)
     # --- Nouvelles méthodes de gestion du modèle ---
     def save_model(self, filepath="yavalath_model.pth"):
         torch.save(self.state_dict(), filepath)
@@ -101,7 +141,8 @@ optimizer = optim.Adam(model.parameters(), lr=0.001)
 
 class AI_Player(player):
 
-    def __init__(self, model_path=None, train_mode=False,model=None, player_id=None, color=None):
+    def __init__(self, model_path=None, train_mode=False,model=None, player_id=None, color=None, reflexes=True):
+        self.reflexes = reflexes  # True : ne joue jamais un coup fatal s'il a mieux (voir coups_reflexes)
         if not color :
             color="red"
         #génère un hash pour générer un id unique
@@ -149,6 +190,11 @@ class AI_Player(player):
         for idx, legal in enumerate(legal_moves):
             if not legal:
                 output[0][idx] = float('-inf')
+        if self.reflexes:
+            permis = coups_reflexes(plateau, self)
+            for idx, case_id in enumerate(plateau.sorted_cases_id):
+                if case_id not in permis:
+                    output[0][idx] = float('-inf')
         
         
 
@@ -166,6 +212,24 @@ class AI_Player(player):
             
         move = plateau.sorted_cases_id[action_index]
         return move
+    
+def coups_reflexes(plateau, joueur):
+    """Réflexes innés (pas appris) : les cases que le joueur a le droit de jouer.
+      1. s'il peut aligner 4, il ne joue que ça ;
+      2. sinon il évite d'aligner exactement 3, et bloque un adversaire qui pourrait aligner 4 ;
+      3. si tout est interdit (position perdue), toutes les cases libres restent permises.
+    Le réseau choisit ensuite parmi ces cases : l'évolution travaille sur la stratégie, pas sur les réflexes."""
+    def aligne(case_id, p, n):
+        q, r = plateau.get_case_by_id(case_id).get_coordonnées()
+        return SmartPlayer.creates_line(None, plateau, q, r, p, n)   # creates_line n'utilise pas self
+    libres = plateau.get_empty_cases()
+    gagnants = [c for c in libres if aligne(c, joueur, 4)]
+    if gagnants:
+        return set(gagnants)
+    menaces = {c for p in plateau.players if p is not joueur and not p.has_lost
+               for c in libres if aligne(c, p, 4)}
+    surs = {c for c in libres if not aligne(c, joueur, 3) and (not menaces or c in menaces)}
+    return surs or set(libres)
     
 class EvolutionTrainer:
     def __init__(self, population_size=10, mutation_rate=0.02, sigma=0.1, autorate=False):
@@ -305,20 +369,16 @@ class EvolutionTrainer:
                 
         # 2.5 on filtre les joueurs qui sont des SmartPlayer (si on en a ajouté pour remplir la population) pour ne pas les sélectionner
         for player in self.players:
-            if isinstance(player, SmartPlayer):
+            if not isinstance(player, AI_Player):
                 self.scores[player.id]["total"] = -999999999 # On les met en bas du classement pour ne pas les sélectionner
                 
                 #player.wins = -1   # ancienne implémentation
-        # 3. Tri par score accumulé
-        # self.players.sort(key=lambda p: p.wins, reverse=True) # ancienne implémentation
-        # tri des ID de joueurs dans self.score selon leur score de win et récupération d'une liste triée
-        #scores_board = sorted(self.scores.keys(), key=lambda id: self.scores[id]["win"], reverse=True)
+        
         # Sélection des meilleurs
-        num_selected = max(2, int(self.population_size*0.2)) # On garde au moins 2
+        num_selected = max(2, int(self.population_size*0.1)) # On garde au moins 2
         # récupérations des meilleurs players selon les id du scores_board
         classement = sorted(self.players, key=lambda p: self.scores[p.id]["total"], reverse=True)
         selected_models = classement[:num_selected]
-        #selected_models = [p for p in self.players[:num_selected]]  # ancienne implémentation
         #ajoutés à la prochaine génération
         next_gen = list(selected_models)
         # Sauvegarde du meilleur modèle
@@ -330,8 +390,9 @@ class EvolutionTrainer:
 
         for player in next_gen:
             player.reset() # Réinitialisation des scores
+
         # Génération de mutants pour remplir 1/5 de la population
-        while len(next_gen) < int(self.population_size*0.4):
+        while len(next_gen) < int(self.population_size*.35):
             parent = random.choice(selected_models)
             child = self.mutate(parent.model)
             joueur_child = AI_Player(model=child, train_mode=False)
@@ -343,16 +404,42 @@ class EvolutionTrainer:
             joueur_child = AI_Player(model=child, train_mode=False)
             joueur_child.reset()
             next_gen.append(joueur_child)
+        # ajout de la génération 40 des instantanés DOSSIER_INSTANTANES/40.pth si disponible
+        pantheon = [f for f in os.listdir(DOSSIER_PANTHEON) if f.endswith(".pth")]
+        if pantheon:
+            # on trie les modèles entraînés par ordre antérieur (les plus anciens en premier) par rapport à la date de modification, le plus récent en premier
+            pantheon.sort(key=lambda f: os.path.getmtime(f"{DOSSIER_PANTHEON}/{f}"), reverse=True)
+            while (len(next_gen) < int(self.population_size*0.8)) and pantheon:
+                model_file = pantheon.pop(0)
+                joueur_nouveau = AI_Player(train_mode=False, model=YavalathNN())
+                joueur_nouveau.model.load_model(f"{DOSSIER_PANTHEON}/{model_file}")
+                joueur_nouveau.reset()
+                next_gen.append(joueur_nouveau)
+        # On ajoute un ExpertPlayer pour diversifier la population
+        expert_count = max(1,int(.1*self.population_size))
+        for i in range(expert_count):
+            bot = ExpertPlayer(id=99*self.population_size+i, color="green", temps=0.05, erreur=i/expert_count)
+            bot.reset()
+            next_gen.append(bot)
+            
+        # Hall of Fame : on remplit avec des modèles entraînés précédemment si disponibles
+        trained_models = [f for f in os.listdir(DOSSIER_INSTANTANES) if f.endswith(".pth")]
+        if trained_models:
+            # on trie les modèles entraînés par ordre antérieur (les plus anciens en premier) par rapport à la date de modification, le plus récent en premier
+            trained_models.sort(key=lambda f: os.path.getmtime(f"{DOSSIER_INSTANTANES}/{f}"), reverse=True)
+            while (len(next_gen) < int(self.population_size*0.85)) and trained_models:
+                model_file = trained_models.pop(0)
+                joueur_nouveau = AI_Player(train_mode=False, model=YavalathNN())
+                joueur_nouveau.model.load_model(f"{DOSSIER_INSTANTANES}/{model_file}")
+                joueur_nouveau.reset()
+                next_gen.append(joueur_nouveau)
+        
         # Remplissage aléatoire pour le reste
-        while len(next_gen) < int(self.population_size*0.8):
+        while len(next_gen) < int(self.population_size):
             joueur_nouveau = AI_Player(train_mode=False,model=YavalathNN())
             joueur_nouveau.reset()
             next_gen.append(joueur_nouveau)
-        while len(next_gen) < self.population_size:
-            bot_difficulty = random.choice([0,1,2,3,4,5,0,1,2,3,4,0,1,2,3,0,1,2,0,1,0])
-            joueur_nouveau = SmartPlayer(id=len(next_gen), color="green", difficulty=bot_difficulty)
-            joueur_nouveau.reset()
-            next_gen.append(joueur_nouveau)
+            
         # Mise à jour de la population
         self.players = next_gen[:self.population_size] # On s'assure de garder la taille fixe
         #destruction des joueurs temporaires
@@ -368,16 +455,20 @@ if __name__ == "__main__":
     # --- CONFIGURATION DE L'HEURE DE FIN ---
     HEURE_ARRET = 0     # Heure (0-23)
     MINUTE_ARRET = 0   # Minutes (0-59)
+    Mycheckpoint = None
 
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--heure_arret", type=int, help="Heure d'arrêt (0-23)")
     parser.add_argument("--minute_arret", type=int, help="Minute d'arrêt (0-59)")
+    parser.add_argument("--checkpoint", type=str, help="Chemin vers le checkpoint pour initialiser la population")
     args = parser.parse_args()
     if args.heure_arret is not None:
         HEURE_ARRET = args.heure_arret
     if args.minute_arret is not None:
         MINUTE_ARRET = args.minute_arret
+    if args.checkpoint is not None:
+        Mycheckpoint = args.checkpoint
 
     auto=False  # Mettre à False pour voir les démonstrations
     Ennemies=[SmartPlayer(id=0, color="blue", difficulty=0), SmartPlayer(id=1, color="red", difficulty=1),
@@ -388,10 +479,13 @@ if __name__ == "__main__":
     # 1. Configuration de l'entraîneur
     # population_size=20 : 20 IA différentes vont s'affronter
     # mutation_rate=0.05 : 5% de chance qu'un poids change lors d'une mutation
-    trainer = EvolutionTrainer(population_size=20, mutation_rate=0.05, sigma=0.1, autorate=True)
+    trainer = EvolutionTrainer(population_size=100, mutation_rate=0.05, sigma=0.1, autorate=True)
     
     # 2. Création de la première génération (aléatoire)
-    trainer.initialize_population()
+    if Mycheckpoint is not None:
+        trainer.initialize_population(checkpoint=Mycheckpoint,reprendre=False)
+    else:
+        trainer.initialize_population()
     # ---------------------------------------
     
     now = datetime.datetime.now()
@@ -421,7 +515,7 @@ if __name__ == "__main__":
             
             # --- Sauvegarde régulière de sécurité ---
             if trainer.generation % 5 == 0:
-                trainer.best_model.save_model(f"trainning/{trainer.generation}.pth")
+                trainer.best_model.save_model(f"{DOSSIER_INSTANTANES}/{trainer.generation}.pth")
 
             # (Optionnel) Tous les 10 tours, on fait jouer le champion contre un random pour voir
             if (trainer.generation) % 10 == 0:

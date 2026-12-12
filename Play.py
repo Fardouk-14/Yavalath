@@ -70,9 +70,18 @@ def jouer_contre_champion():
                     print("Pas de modèle NN disponible. Entraînez d'abord avec Model.py")
                     continue
                 print("\nDémonstration : IA (NN) Rouge vs Bot Vert")
+                lvl = input("Niveau du Bot Vert (1-6) : ")
+                try:
+                    lvl = int(lvl)
+                    lvl = max(1, min(lvl, 6))
+                except ValueError:
+                    print("Niveau invalide. Utilisation du niveau 1 par défaut.")
+                    lvl = 5
                 p1 = AI_Player(player_id=1, color="red", model_path=model_file)
-                p2 = SmartPlayer(2, "#00b500")
-                plateau.new_game([p1, p2], parties=3, display=True)
+                p2 = SmartPlayer(2, "#00b500",lvl)
+                for _ in range(3):
+                    plateau.new_game([p1, p2], parties=1, display=True)
+                    plateau=Yavalath()
                 
             else:
                 print("Choix non reconnu.")

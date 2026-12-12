@@ -210,3 +210,8 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 AI/param.json
+AI/diplome_v1.pth
+AI/diplome.pth
+AI/lecons*.pt
+AI/pantheon/
+AI/diplome*.pth
