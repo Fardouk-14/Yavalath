@@ -11,6 +11,8 @@ from Yavalath import player, Yavalath
 from SmartPlayer import SmartPlayer
 import multiprocessing as mp
 import json
+import io
+import sqlite3
 from ExpertPlayer import ExpertPlayer
 
 PARAM_FILE = "AI/param.json"
@@ -18,9 +20,83 @@ DOSSIER_PANTHEON = "AI/pantheon"
 DOSSIER_INSTANTANES = "trainning"
 SIGMA_0, SIGMA_MIN, TAU = 0.3, 0.02, 200   # sigma : 30 % au départ, jamais moins de 2 %
 RATE_MIN, RATE_MAX = 0.02, 0.5             # part des poids touchés, tirée pour chaque enfant
-BAREME = {"duel": 4.0, "duel_hasard": 1.0, "trio": 2.0}
+BAREME = {"duel": 4.0, "duel_hasard": 2.0, "trio": 1.0}
 POIDS_EXPERT = 3.0   # une partie contre un ExpertPlayer compte 3 fois plus
 _POPULATION = None  # rempli juste avant de créer le pool ; les workers en héritent (fork)
+
+# --- Records : examen fixe contre l'Expert, historique SQLite et panthéon mobile ---
+FICHIER_RECORDS = "AI/records.db"
+NB_RECORDS = 5                         # réseaux gardés (blob) et réinjectés dans chaque génération
+NB_CANDIDATS = 3                       # les 3 premiers nouveaux réseaux du tournoi passent l'examen
+EXAMEN_ERREURS = (0.9, 0.7, 0.5, 0.3)  # niveaux de l'Expert ; une partie vaut (1 - erreur)
+EXAMEN_GRAINES = 25                    # 25 ouvertures x 2 côtés = 50 parties par niveau
+EXAMEN_PAS = 0.02                      # pas de l'horloge fictive (0.0025 : Expert plus fort, examen 100 fois plus lent)
+# les notes ne se comparent qu'entre examens identiques : on enregistre la configuration avec chaque note
+EXAMEN_CONFIG = f"erreurs={','.join(map(str, EXAMEN_ERREURS))};graines={EXAMEN_GRAINES};pas={EXAMEN_PAS}"
+_CANDIDATS = None                      # modèles à examiner ; les workers en héritent (fork)
+
+class HorlogeFixe:
+    """Horloge fictive : elle avance d'un pas à chaque lecture. L'Expert de l'examen réfléchit
+    alors à quantité de calcul fixe, quelle que soit la charge de la machine (examen reproductible)."""
+    def __init__(self, pas):
+        self.t, self.pas = 0.0, pas
+    def perf_counter(self):
+        self.t += self.pas
+        return self.t
+
+def jouer_examen(tache):
+    """Une partie d'examen. Pour une même tâche, c'est toujours la même partie (mêmes graines)."""
+    i, erreur, graine, reseau_commence = tache
+    import ExpertPlayer as module_expert
+    module_expert.time = HorlogeFixe(EXAMEN_PAS)  # dans ce worker seulement, jamais dans le tournoi
+    random.seed(graine)                           # mêmes 4 coups d'ouverture à chaque génération
+    expert = ExpertPlayer(id=-1, color="green", temps=0.05, erreur=erreur)
+    expert.rng = random.Random(graine)            # mêmes coups au hasard de l'Expert
+    reseau = AI_Player(model=_CANDIDATS[i], train_mode=False)
+    expert.reset(); reseau.reset()
+    ordre = [reseau, expert] if reseau_commence else [expert, reseau]
+    w, l, d = Yavalath().new_game(ordre, parties=1, display=False, coups_aleatoires=4)
+    points = 1.0 if w is reseau else (0.5 if reseau in d else 0.0)
+    return i, points * (1 - erreur)
+
+def ouvrir_records(chemin=FICHIER_RECORDS):
+    db = sqlite3.connect(chemin)
+    db.execute("""CREATE TABLE IF NOT EXISTS examens (
+        id INTEGER PRIMARY KEY,
+        horodatage TEXT,      -- date et heure de l'examen
+        generation INTEGER,   -- génération du run (repart de 0 avec --checkpoint)
+        joueur TEXT,          -- adresse mémoire du joueur, en hexadécimal
+        score REAL,           -- note d'examen en %
+        examen TEXT,          -- configuration de l'examen (EXAMEN_CONFIG)
+        reseau BLOB)          -- poids du réseau ; gardés pour les NB_RECORDS meilleurs seulement""")
+    return db
+
+def reseau_vers_blob(model):
+    tampon = io.BytesIO()
+    torch.save(model.state_dict(), tampon)
+    return tampon.getvalue()
+
+def blob_vers_reseau(blob):
+    m = YavalathNN()
+    m.load_state_dict(torch.load(io.BytesIO(blob)))
+    m.eval()
+    return m
+
+def charger_records(db, nombre=NB_RECORDS):
+    """Les meilleurs réseaux gardés, pour la configuration d'examen actuelle : [(id, score, generation, modèle)]."""
+    lignes = db.execute("""SELECT id, score, generation, reseau FROM examens
+                           WHERE reseau IS NOT NULL AND examen = ? ORDER BY score DESC LIMIT ?""",
+                        (EXAMEN_CONFIG, nombre)).fetchall()
+    return [(i, s, g, blob_vers_reseau(b)) for i, s, g, b in lignes]
+
+def exporter_records(dossier="AI/records"):
+    """Écrit les records gardés en .pth (pour banc.py ou Play.py)."""
+    os.makedirs(dossier, exist_ok=True)
+    db = ouvrir_records()
+    for i, s, g, m in charger_records(db):
+        chemin = f"{dossier}/record_{i}_g{g}_{s:.1f}.pth"
+        m.save_model(chemin)
+    db.close()
 
 
 
@@ -44,14 +120,14 @@ def jouer_match(indices):
     for ordre, hasard, type_partie in parties:
         w, l, d = plateau.new_game(ordre, parties=1, display=False, coups_aleatoires=hasard)
         score = BAREME[type_partie]
-        if any(isinstance(p, ExpertPlayer) for p in ordre):
-            score *= POIDS_EXPERT
         if w is not None and w.id in pts:
-            pts[w.id]["win"] += score
+            pts[w.id]["win"] += score *(POIDS_EXPERT if any(isinstance(j, ExpertPlayer) for j in ordre) else 1)
         for p in l:
-            if p.id in pts: pts[p.id]["loss"] -= score / 4
+            if p.id in pts: pts[p.id]["loss"] += score
         for p in d:
-            if p.id in pts: pts[p.id]["draw"] += score / 2
+            if type_partie == "trio" and p.id in pts:
+                pts[p.id]["win"] += (score/2) * (POIDS_EXPERT if any(isinstance(j, ExpertPlayer) for j in ordre) else 1)
+            if p.id in pts: pts[p.id]["draw"] += score
     return pts
 def symetries_plateau():
     """Les 12 symétries de l'hexagone (6 rotations, 6 réflexions), sous forme de permutations.
@@ -241,6 +317,49 @@ class EvolutionTrainer:
         self.scores={}
         self.best_model = None
         self.autorate = autorate
+        self.db = ouvrir_records()
+        records = charger_records(self.db)
+        if records:
+            print("Records : " + ", ".join(f"{s:.1f} % (gén. {g})" for _, s, g, _ in records))
+
+    def examiner(self, classement):
+        """Les meilleurs nouveaux réseaux passent le même examen contre l'Expert. Toutes les notes sont
+        gardées dans la base ; les poids, seulement pour les NB_RECORDS meilleurs."""
+        global _CANDIDATS
+        candidats = [p for p in classement
+                     if isinstance(p, AI_Player) and not getattr(p, "origine", None)
+                     and not getattr(p, "examine", False)][:NB_CANDIDATS]
+        if not candidats:
+            return
+        _CANDIDATS = [p.model for p in candidats]
+        taches = [(i, e, g, c) for i in range(len(candidats)) for e in EXAMEN_ERREURS
+                  for g in range(EXAMEN_GRAINES) for c in (True, False)]
+        notes = [0.0] * len(candidats)
+        nb_workers = max(1, (os.cpu_count() or 2) - 2)
+        with mp.get_context("fork").Pool(nb_workers, initializer=_init_worker) as pool:
+            for i, pts in pool.imap_unordered(jouer_examen, taches, chunksize=2):
+                notes[i] += pts
+        maximum = 2 * EXAMEN_GRAINES * sum(1 - e for e in EXAMEN_ERREURS)
+        maintenant = datetime.datetime.now().isoformat(timespec="seconds")
+        ancien_record = self.db.execute("SELECT MAX(score) FROM examens WHERE examen = ?",
+                                        (EXAMEN_CONFIG,)).fetchone()[0]
+        pourcents = [round(100 * n / maximum, 2) for n in notes]
+        for p, pourcent in zip(candidats, pourcents):
+            p.examine = True                      # un élite gardé n'est pas réexaminé
+            self.db.execute("INSERT INTO examens (horodatage, generation, joueur, score, examen, reseau) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (maintenant, self.generation, f"{p.id:x}", pourcent,
+                             EXAMEN_CONFIG, reseau_vers_blob(p.model)))
+        # on ne garde les poids que des NB_RECORDS meilleurs de la configuration d'examen actuelle
+        self.db.execute("""UPDATE examens SET reseau = NULL WHERE reseau IS NOT NULL AND id NOT IN
+                           (SELECT id FROM examens WHERE reseau IS NOT NULL AND examen = ?
+                            ORDER BY score DESC LIMIT ?)""", (EXAMEN_CONFIG, NB_RECORDS))
+        self.db.commit()
+        if ancien_record is None or max(pourcents) > ancien_record:
+            print(f"    * Nouveau record : {max(pourcents):.2f} %")
+        tops = self.db.execute("SELECT score FROM examens WHERE reseau IS NOT NULL ORDER BY score DESC").fetchall()
+        print("    Examen : " + ", ".join(f"{x:.2f} %" for x in pourcents)
+              + " | records : " + ", ".join(f"{s:.2f}" for (s,) in tops))
 
     def sauver_etat(self, chemin_modele):
         etat = {
@@ -361,11 +480,12 @@ class EvolutionTrainer:
         with mp.get_context("fork").Pool(nb_workers, initializer=_init_worker) as pool:
             for pts in pool.imap_unordered(jouer_match, taches, chunksize=1):
                 for pid, s in pts.items():
+                    
                     for cle in ("win", "loss", "draw"):
                         self.scores[pid][cle] += s[cle]
         for p in self.players:
             s = self.scores[p.id]
-            s["total"] = s["win"] + s["loss"] + s["draw"]
+            s["total"] = (s["win"] ) / max(1, s["loss"] + s["draw"]/2)
                 
         # 2.5 on filtre les joueurs qui sont des SmartPlayer (si on en a ajouté pour remplir la population) pour ne pas les sélectionner
         for player in self.players:
@@ -386,6 +506,7 @@ class EvolutionTrainer:
         self.best_model.save_model(f"AI/best.pth")
         self.sauver_etat("AI/best.pth")
         print(f"Meilleur score cette génération : {self.scores[next_gen[0].id]['total']} points.")
+        self.examiner(classement)
         # Réinitialisation des scores des joueurs sélectionnés et génération suivante
 
         for player in next_gen:
@@ -405,6 +526,13 @@ class EvolutionTrainer:
             joueur_child.reset()
             next_gen.append(joueur_child)
         # ajout de la génération 40 des instantanés DOSSIER_INSTANTANES/40.pth si disponible
+        for _, score, gen_record, modele in charger_records(self.db):   # panthéon mobile
+            if len(next_gen) >= int(self.population_size*0.8):
+                break
+            joueur_nouveau = AI_Player(train_mode=False, model=modele)
+            joueur_nouveau.origine = "record"
+            joueur_nouveau.reset()
+            next_gen.append(joueur_nouveau)
         pantheon = [f for f in os.listdir(DOSSIER_PANTHEON) if f.endswith(".pth")]
         if pantheon:
             # on trie les modèles entraînés par ordre antérieur (les plus anciens en premier) par rapport à la date de modification, le plus récent en premier
@@ -413,6 +541,7 @@ class EvolutionTrainer:
                 model_file = pantheon.pop(0)
                 joueur_nouveau = AI_Player(train_mode=False, model=YavalathNN())
                 joueur_nouveau.model.load_model(f"{DOSSIER_PANTHEON}/{model_file}")
+                joueur_nouveau.origine = "pantheon"
                 joueur_nouveau.reset()
                 next_gen.append(joueur_nouveau)
         # On ajoute un ExpertPlayer pour diversifier la population
@@ -431,6 +560,7 @@ class EvolutionTrainer:
                 model_file = trained_models.pop(0)
                 joueur_nouveau = AI_Player(train_mode=False, model=YavalathNN())
                 joueur_nouveau.model.load_model(f"{DOSSIER_INSTANTANES}/{model_file}")
+                joueur_nouveau.origine = "instantane"
                 joueur_nouveau.reset()
                 next_gen.append(joueur_nouveau)
         
@@ -462,7 +592,11 @@ if __name__ == "__main__":
     parser.add_argument("--heure_arret", type=int, help="Heure d'arrêt (0-23)")
     parser.add_argument("--minute_arret", type=int, help="Minute d'arrêt (0-59)")
     parser.add_argument("--checkpoint", type=str, help="Chemin vers le checkpoint pour initialiser la population")
+    parser.add_argument("--exporter_records", action="store_true", help="Écrit les records de AI/records.db en .pth dans AI/records/, puis s'arrête")
     args = parser.parse_args()
+    if args.exporter_records:
+        exporter_records()
+        raise SystemExit
     if args.heure_arret is not None:
         HEURE_ARRET = args.heure_arret
     if args.minute_arret is not None:
