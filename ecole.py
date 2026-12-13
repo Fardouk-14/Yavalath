@@ -14,7 +14,7 @@ Trois étapes :
      AI/lecons_eleve.pt.
   2. Évolution : la note d'un réseau est la qualité moyenne des coups qu'il choisit.
      Pas de partie à jouer : toutes les positions passent dans le réseau en un seul calcul.
-     Sélection, mutation et croisement sont ceux de Model.py (EvolutionTrainer).
+     Sélection, mutation et croisement sont ceux de ancien_protocole.py (EvolutionTrainer).
   3. Diplôme : le meilleur réseau est sauvegardé dans AI/diplome.pth, puis il passe
      un examen contre les SmartPlayers de niveau 0 à 2, des deux côtés, et contre
      l'ExpertPlayer à plusieurs taux d'erreur.
@@ -36,7 +36,8 @@ import io
 
 import torch
 
-from Model import YavalathNN, AI_Player, EvolutionTrainer
+from modele import YavalathNN, AI_Player
+from ancien_protocole import EvolutionTrainer
 from SmartPlayer import SmartPlayer
 from Yavalath import Yavalath
 from ExpertPlayer import ExpertPlayer
@@ -198,7 +199,7 @@ def ecole(X, Q, generations, taille, depart, lot=2000):
     coupe = int(len(X) * 0.8)
     Xa, Qa, Xv, Qv = X[ordre[:coupe]], Q[ordre[:coupe]], X[ordre[coupe:]], Q[ordre[coupe:]]
 
-    trainer = EvolutionTrainer(population_size=taille, autorate=True)   # mutate et make_child de Model.py
+    trainer = EvolutionTrainer(population_size=taille, autorate=True)   # mutate et make_child de ancien_protocole.py
     population = [YavalathNN() for _ in range(taille)]
     if depart and os.path.exists(depart):
         population[0].load_model(depart)

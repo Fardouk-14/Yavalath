@@ -1,7 +1,7 @@
 import os
 import sys
 from Yavalath import Yavalath, human_player
-from Model import AI_Player
+from modele import AI_Player
 from SmartPlayer import SmartPlayer
 
 def jouer_contre_champion():
@@ -37,7 +37,7 @@ def jouer_contre_champion():
             
             if choix == '1':
                 if not model_file:
-                    print("Pas de modèle NN disponible. Entraînez d'abord avec Model.py")
+                    print("Pas de modèle NN disponible. Entraînez d'abord avec protocole_ELO.py")
                     continue
                 print("\nVous êtes Bleu, l'IA (NN) est Rouge. Bonne chance !")
                 p1 = human_player(1, "blue")
@@ -46,7 +46,7 @@ def jouer_contre_champion():
                 
             elif choix == '2':
                 if not model_file:
-                    print("Pas de modèle NN disponible. Entraînez d'abord avec Model.py")
+                    print("Pas de modèle NN disponible. Entraînez d'abord avec protocole_ELO.py")
                     continue
                 print("\nL'IA (NN) est Rouge, vous êtes Bleu.")
                 p1 = AI_Player(player_id=1, color="red", model_path=model_file)
@@ -67,7 +67,7 @@ def jouer_contre_champion():
                 
             elif choix == '5':
                 if not model_file:
-                    print("Pas de modèle NN disponible. Entraînez d'abord avec Model.py")
+                    print("Pas de modèle NN disponible. Entraînez d'abord avec protocole_ELO.py")
                     continue
                 print("\nDémonstration : IA (NN) Rouge vs Bot Vert")
                 lvl = input("Niveau du Bot Vert (1-6) : ")

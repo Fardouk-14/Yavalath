@@ -215,3 +215,15 @@ AI/diplome.pth
 AI/lecons*.pt
 AI/pantheon/
 AI/diplome*.pth
+AI/records_avant_v2.db
+.gitignore
+AI/pantheon_archive/40.pth
+.gitignore
+AI/pantheon_archive/135.pth
+.gitignore
+AI/records.db
+AI/pantheon_archive/100.pth
+.gitignore
+AI/pantheon_archive/diplome_expert.pth
+AI/pantheon_archive/diplome_eleve.pth
+AI/pantheon_archive/diplome_v1.pth
