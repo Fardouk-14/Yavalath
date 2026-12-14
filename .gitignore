@@ -209,21 +209,19 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
-AI/param.json
-AI/diplome_v1.pth
-AI/diplome.pth
-AI/lecons*.pt
+
+# --- Projet Yavalath : données produites par l'entraînement (jamais dans git) ---
+# Les réseaux du dépôt restent suivis : AI/best.pth et AI/champion_final.pth (déjà dans git).
+# Bases SQLite (Elo des réseaux, Elo humain, records) et leurs fichiers temporaires
+AI/*.db
+AI/*.db-journal
+# Populations, instantanés et tableaux de bord des protocoles Elo (AI/elo, AI/elo_lignes, sauvegardes...)
+AI/elo*/
+# Panthéon, archives, leçons de l'école, réseaux diplômés, records exportés, état de l'ancien protocole
 AI/pantheon/
+AI/pantheon_archive/
+AI/records/
+AI/lecons*.pt
 AI/diplome*.pth
-AI/records_avant_v2.db
-.gitignore
-AI/pantheon_archive/40.pth
-.gitignore
-AI/pantheon_archive/135.pth
-.gitignore
-AI/records.db
-AI/pantheon_archive/100.pth
-.gitignore
-AI/pantheon_archive/diplome_expert.pth
-AI/pantheon_archive/diplome_eleve.pth
-AI/pantheon_archive/diplome_v1.pth
+AI/param.json
+AI/param.json.tmp
